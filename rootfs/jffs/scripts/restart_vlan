@@ -1,0 +1,141 @@
+#!/bin/sh
+# restart_vlan — rebuild VLAN bridges and move wireless interfaces per config
+#
+# Called by:
+#   - vlan-config.sh after applying changes
+#   - service-event after a wireless restart (to re-patch /tmp/ configs)
+#
+# VLAN definitions (which VLANs exist) come from nvram vlan_rulelist.
+# Per-interface assignments come from /jffs/configs/vlan_iface_map, which
+# maps individual ath interfaces to VLAN bridges. This allows different
+# radios at the same BSS index to be on different VLANs.
+#
+# IMPORTANT: eth0 and default VLANs 501/502/503 are firmware-managed.
+# This script NEVER touches eth0, eth0.*, or br-vlan501/502/503.
+# All custom VLAN bridges use eth1 exclusively.
+#
+# Format of /jffs/configs/vlan_iface_map:
+#   ath003 600
+#   ath102 600
+#   ath203 700
+# (one interface per line: IFACE VID)
+
+. /jffs/scripts/vlan_parse.sh
+
+UPLINK="eth1"
+logger -t restart_vlan "uplink interface: $UPLINK"
+
+IFACE_MAP="/jffs/configs/vlan_iface_map"
+RULES_TMP="/tmp/vlan_rules_tmp"
+
+# Default VLANs managed by firmware — never touch these
+is_default_vlan() {
+    case "$1" in
+        501|502|503) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ----------------------------------------------------------------------------
+# 1. Tear down custom VLAN bridges and eth1 subinterfaces (skip defaults)
+# ----------------------------------------------------------------------------
+brctl show 2>/dev/null | awk 'NR>1 && /^br-vlan/ {print $1}' | while read br; do
+    # Extract VID from bridge name (br-vlan600 → 600)
+    VID="${br#br-vlan}"
+    is_default_vlan "$VID" && continue
+
+    brctl show "$br" 2>/dev/null | awk 'NR>1 {print $NF}' | while read member; do
+        brctl delif "$br" "$member" 2>/dev/null
+    done
+    ip link set "$br" down
+    brctl delbr "$br" 2>/dev/null
+done
+
+# Only tear down eth1.* subinterfaces — never eth0.*
+ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep "^eth1\." | while read iface; do
+    ip link set "$iface" down
+    ip link delete "$iface" 2>/dev/null
+done
+
+rm -f "$RULES_TMP"
+
+# ----------------------------------------------------------------------------
+# 2. Rebuild eth1 VLAN subinterfaces and bridges from nvram (skip defaults)
+# ----------------------------------------------------------------------------
+parse_vlan_rules > "$RULES_TMP"
+
+if [ ! -s "$RULES_TMP" ]; then
+    logger -t restart_vlan "WARNING: no VLAN rules found in nvram vlan_rulelist"
+    logger -t restart_vlan "raw nvram: $(nvram get vlan_rulelist)"
+fi
+
+while read VID WIFI_BITMAP; do
+    is_default_vlan "$VID" && continue
+
+    ip link add link "${UPLINK}" name "${UPLINK}.${VID}" type vlan id "${VID}" 2>/dev/null
+    ip link set "${UPLINK}.${VID}" up
+
+    brctl addbr "br-vlan${VID}" 2>/dev/null
+    ip link set "br-vlan${VID}" up
+
+    brctl addif "br-vlan${VID}" "${UPLINK}.${VID}" 2>/dev/null
+
+    # Register with NSS ECM (best-effort; needs debugfs mounted, may lack perms)
+    echo "br-vlan${VID}" > /sys/kernel/debug/ecm/nss_ipv4_bridge_register 2>/dev/null || true
+done < "$RULES_TMP"
+
+rm -f "$RULES_TMP"
+
+# ----------------------------------------------------------------------------
+# 3. Patch bridge= in hostapd configs AND move interfaces between bridges
+#
+# Reads per-interface assignments from /jffs/configs/vlan_iface_map.
+# Each line: IFACE VID  (e.g. "ath003 600" → bridge=br-vlan600)
+#
+# Interfaces NOT listed in the map default to br0.
+#
+# Primary BSSes (ath0, ath1, ath2) use wds_bridge= — skipped by the
+# grep -q "^bridge=" guard below.
+# ----------------------------------------------------------------------------
+CONF_DIR="/tmp/etc/Wireless/conf"
+
+for radio in 0 1 2; do
+    for bss in 1 2 3 4; do
+        IFACE="ath${radio}$(printf '%02d' $bss)"
+        CFG="${CONF_DIR}/hostapd_${IFACE}.conf"
+
+        [ -f "$CFG" ]             || continue
+        grep -q "^bridge=" "$CFG" || continue
+
+        # Skip if interface doesn't exist (BSS not active)
+        ip link show "$IFACE" > /dev/null 2>&1 || continue
+
+        # Look up this specific interface in the map file
+        BRIDGE="br0"
+        if [ -f "$IFACE_MAP" ]; then
+            MAP_VID=$(awk -v iface="$IFACE" '$1 == iface {print $2; exit}' "$IFACE_MAP" | tr -d '[:space:]')
+            if [ -n "$MAP_VID" ]; then
+                BRIDGE="br-vlan${MAP_VID}"
+            fi
+        fi
+
+        # a) Patch config for persistence
+        sed -i "s/^bridge=.*/bridge=${BRIDGE}/" "$CFG"
+
+        # b) Find current bridge and move if different
+        CUR_BR=$(brctl show 2>/dev/null | awk -v iface="$IFACE" '
+            /^[a-z]/ { br=$1 }
+            $NF == iface { print br }
+        ' | tr -d '[:space:]')
+
+        if [ "$CUR_BR" != "$BRIDGE" ]; then
+            [ -n "$CUR_BR" ] && brctl delif "$CUR_BR" "$IFACE" 2>/dev/null
+            brctl addif "$BRIDGE" "$IFACE" 2>/dev/null
+            logger -t restart_vlan "${IFACE}: moved from ${CUR_BR:-none} to ${BRIDGE}"
+        else
+            logger -t restart_vlan "${IFACE}: already on ${BRIDGE}"
+        fi
+    done
+done
+
+logger -t restart_vlan "VLAN bridge reconfiguration complete"

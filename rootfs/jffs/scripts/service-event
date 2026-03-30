@@ -1,0 +1,18 @@
+#!/bin/sh
+# /jffs/scripts/service-event
+# Called by Asuswrt/Merlin after a service action completes.
+# Arguments: $1 = event (e.g. "restart"), $2 = service (e.g. "wireless")
+#
+# We hook into wireless restarts to re-apply VLAN bridge assignments,
+# because ASUS regenerates /tmp/etc/Wireless/conf/hostapd_*.conf on every
+# wireless restart and our bridge= patches are lost.
+
+EVENT="$1"
+SERVICE="$2"
+
+if [ "$EVENT" = "restart" ] && [ "$SERVICE" = "wireless" ]; then
+    # Small delay to ensure hostapd has finished loading all BSSes
+    sleep 2
+    logger -t service-event "wireless restarted — re-applying VLAN bridge config"
+    sh /jffs/scripts/restart_vlan
+fi

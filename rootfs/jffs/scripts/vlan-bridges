@@ -1,0 +1,70 @@
+#!/bin/sh
+# vlan-bridges — create 802.1q VLAN subinterfaces and per-VLAN Linux bridges
+#
+# Run at boot AFTER the uplink ethernet interface is up and BEFORE hostapd
+# starts. hostapd joins wireless VAPs to these bridges via bridge= in each
+# BSS config (patched by restart_vlan).
+#
+# IMPORTANT: eth0 and default VLANs 501/502/503 are firmware-managed.
+# This script NEVER touches eth0, eth0.*, or br-vlan501/502/503.
+# All custom VLAN bridges use eth1 exclusively.
+#
+# Reads VLAN definitions from nvram vlan_rulelist.
+# See /jffs/scripts/vlan_parse.sh for the format description.
+
+. /jffs/scripts/vlan_parse.sh
+
+UPLINK="eth1"
+
+# Default VLANs managed by firmware — never touch these
+is_default_vlan() {
+    case "$1" in
+        501|502|503) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+start() {
+    parse_vlan_rules | while read VID WIFI_BITMAP; do
+        is_default_vlan "$VID" && continue
+
+        # --- 802.1q subinterface on eth1 ---
+        if ! ip link show dev "${UPLINK}.${VID}" > /dev/null 2>&1; then
+            ip link add link "${UPLINK}" name "${UPLINK}.${VID}" type vlan id "${VID}"
+        fi
+        ip link set "${UPLINK}.${VID}" up
+
+        # --- VLAN bridge ---
+        if ! ip link show dev "br-vlan${VID}" > /dev/null 2>&1; then
+            brctl addbr "br-vlan${VID}"
+        fi
+        ip link set "br-vlan${VID}" up
+
+        brctl addif "br-vlan${VID}" "${UPLINK}.${VID}" 2>/dev/null
+
+        # Register with NSS ECM (best-effort; needs debugfs mounted, may lack perms)
+        echo "br-vlan${VID}" > /sys/kernel/debug/ecm/nss_ipv4_bridge_register 2>/dev/null || true
+    done
+}
+
+stop() {
+    # Only tear down custom VLAN bridges — skip defaults
+    brctl show 2>/dev/null | awk 'NR>1 && /^br-vlan/ {print $1}' | while read br; do
+        VID="${br#br-vlan}"
+        is_default_vlan "$VID" && continue
+        ip link set "$br" down 2>/dev/null
+        brctl delbr "$br" 2>/dev/null
+    done
+    # Only remove eth1.* subinterfaces — never eth0.*
+    ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep "^eth1\." | while read iface; do
+        ip link set "$iface" down
+        ip link delete "$iface" 2>/dev/null
+    done
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop  ;;
+    restart) stop; start ;;
+    *)       echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

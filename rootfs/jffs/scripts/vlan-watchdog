@@ -1,0 +1,44 @@
+#!/bin/sh
+# vlan-watchdog — periodically verify ath interfaces are on correct bridges
+#
+# Intended to be run via cru (ASUS cron) every minute as a fallback when
+# /jffs/scripts/service-event is not supported by the firmware.
+#
+# Install:
+#   cru a vlan-watchdog "* * * * * /jffs/scripts/vlan-watchdog"
+#
+# To persist across reboots, add the cru command to /jffs/scripts/services-start
+#
+# Only takes action if an interface is on the wrong bridge — no disruption
+# when everything is already correct.
+
+IFACE_MAP="/jffs/configs/vlan_iface_map"
+CONF_DIR="/tmp/etc/Wireless/conf"
+
+[ -f "$IFACE_MAP" ] || exit 0
+
+NEEDS_FIX=0
+
+while read IFACE VID; do
+    [ -z "$IFACE" ] && continue
+    [ -z "$VID" ] && continue
+
+    TARGET="br-vlan${VID}"
+
+    # Check current bridge
+    CUR_BR=$(brctl show 2>/dev/null | awk -v iface="$IFACE" '
+        /^[a-z]/ { br=$1 }
+        $NF == iface { print br }
+    ' | tr -d '[:space:]')
+
+    if [ "$CUR_BR" != "$TARGET" ]; then
+        NEEDS_FIX=1
+        break
+    fi
+done < "$IFACE_MAP"
+
+# Only run restart_vlan if something is wrong
+if [ "$NEEDS_FIX" = "1" ]; then
+    logger -t vlan-watchdog "bridge mismatch detected — running restart_vlan"
+    sh /jffs/scripts/restart_vlan
+fi
